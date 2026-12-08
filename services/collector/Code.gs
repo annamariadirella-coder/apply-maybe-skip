@@ -398,7 +398,8 @@ const BOARDS = BOARD_ROWS.map((r,i)=>({provider:r[0],board:r[1],company:r[2],reg
 const DISCOVERY_SOURCES = [
   {provider:'remotive',name:'Remotive',max_pages:1,documentation:'https://github.com/remotive-com/remote-jobs-api',delay_hours:24},
   {provider:'arbeitnow',name:'Arbeitnow',max_pages:10,documentation:'https://www.arbeitnow.com/blog/job-board-api'},
-  {provider:'jobicy',name:'Jobicy',max_pages:10,documentation:'https://jobicy.com/jobs-rss-feed',delay_hours:3,window_days:7}
+  {provider:'jobicy',name:'Jobicy',max_pages:10,documentation:'https://jobicy.com/jobs-rss-feed',delay_hours:3,window_days:7},
+  {provider:'handpicked',name:'Handpicked Berlin',max_pages:1,documentation:'https://handpickedberlin.com/jobs/',window_days:30,max_leads:100}
 ];
 const CONFIG_KEYS = ['EVIDENCE_FILE_ID','CHARTER_FILE_ID','TRACKER_SHEET_ID','TRACKER_RANGE','OUTPUT_FOLDER_ID'];
 function norm(v) {return String(v || '').normalize('NFKC').toLowerCase().replace(/\s+/g,' ').trim();}
@@ -662,6 +663,12 @@ function leadFrom(raw,source) {
   if(source.provider==='remotive') job={id:String(raw.id),company:raw.company_name,title:raw.title,url:raw.url,location:'Remote '+raw.candidate_required_location,description:plain(raw.description),published_at:raw.publication_date};
   else if(source.provider==='arbeitnow') job={id:raw.slug,company:raw.company_name,title:raw.title,url:raw.url,location:(raw.remote?'Remote ':'')+raw.location,description:plain(raw.description),published_at:new Date(raw.created_at*1000).toISOString()};
   else if(source.provider==='jobicy') job={id:String(raw.id),company:raw.companyName,title:plain(raw.jobTitle),url:raw.url,location:'Remote '+raw.jobGeo,description:plain(raw.jobDescription),published_at:raw.pubDate};
+  else if(source.provider==='handpicked') {
+    const countries=Array.isArray(raw.remoteCountryCodes)?raw.remoteCountryCodes:[];
+    const remote=raw.remoteType==='remote' && countries.includes('DE');
+    job={id:String(raw.id || ''),company:raw.company,title:raw.title,url:raw.url,
+      location:(remote?'Remote Germany; ':'')+String(raw.location || ''),description:'',published_at:raw.postedAt || ''};
+  }
   else throw new Error('Unknown discovery source');
   if(!job.id || !job.company || !job.title || !job.url) throw new Error('Incomplete discovery record');
   canonical(job.url);
@@ -691,6 +698,15 @@ function discoverArbeitnow(source,progress) {
 }
 function discoverFeed(source,progress) {
   if(source.provider==='arbeitnow') return discoverArbeitnow(source,progress);
+  if(source.provider==='handpicked') {
+    const rows=JSON.parse(fetchResponse('https://handpickedberlin.com/jobs/search-index.json').getContentText());
+    if(!Array.isArray(rows) || rows.length>20000) throw new Error('Invalid Handpicked Berlin index');
+    const cutoff=new Date(Date.now()-(source.window_days || 30)*86400000).toISOString().slice(0,10);
+    const recent=rows.filter(r=>r && /^\d{4}-\d{2}-\d{2}$/.test(r.postedAt || '') && r.postedAt>=cutoff && r.postedAt<=new Date().toISOString().slice(0,10));
+    const matching=recent.sort((a,b)=>b.postedAt.localeCompare(a.postedAt)).map(r=>leadFrom(r,source)).filter(j=>!exclusionReason(j));
+    // Keep this public discovery feed bounded; omissions are explicitly reported as truncated.
+    return {jobs:matching.slice(0,source.max_leads || 100),pages:1,truncated:matching.length>(source.max_leads || 100),index_postings:rows.length,recent_postings:recent.length};
+  }
   let jobs=[],cursor=null,hasMore=false;const cursors=new Set();
   for(let page=1;page<=source.max_pages;page++) {
     let url;
@@ -747,7 +763,7 @@ function marketDiscovery(tracked,knownJobs,state) {
         });
       });
       if(feed.checkpoint) progress[source.provider]=feed.checkpoint;
-      stats.push({source:source.name,postings:feed.jobs.length,companies:new Set(feed.jobs.map(j=>norm(j.company))).size,pages:feed.pages,pages_visited:feed.pages_visited || null,truncated:feed.truncated,next_backlog_page:feed.checkpoint?feed.checkpoint.next_page:null,cycle_finished:feed.cycle_finished || false,role_location_matches:matched,role_families:families,new_leads:newLeads,refreshed_leads:kept-newLeads});
+      stats.push({source:source.name,postings:feed.jobs.length,index_postings:feed.index_postings==null?null:feed.index_postings,recent_postings:feed.recent_postings==null?null:feed.recent_postings,companies:new Set(feed.jobs.map(j=>norm(j.company))).size,pages:feed.pages,pages_visited:feed.pages_visited || null,truncated:feed.truncated,next_backlog_page:feed.checkpoint?feed.checkpoint.next_page:null,cycle_finished:feed.cycle_finished || false,role_location_matches:matched,role_families:families,new_leads:newLeads,refreshed_leads:kept-newLeads});
     } catch(e) {if(e.message==='TimeBudget') {stats.push({source:source.name,status:'deferred_time_budget'});return;} errors.push(Object.assign({stage:'discovery',board:source.provider},diagnostic(e.message)));stats.push({source:source.name,status:'error'});}
   });
   // These are public ATS references, not trusted evidence or fit decisions.
